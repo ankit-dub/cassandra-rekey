@@ -34,10 +34,15 @@ CREATE TABLE IF NOT EXISTS {ks}.rekey_jobs (
     table_name text,
     status text,
     total_chunks int,
+    schema_fingerprint text,
     created_at timestamp,
     PRIMARY KEY (job_id, table_name)
 );
 """
+
+_DDL_JOBS_FINGERPRINT = (
+    "ALTER TABLE {ks}.rekey_jobs ADD schema_fingerprint text"
+)
 
 _DDL_CHUNKS = """
 CREATE TABLE IF NOT EXISTS {ks}.rekey_chunks (
@@ -71,14 +76,43 @@ class StateStore:
         self._s.execute(SimpleStatement(_DDL_KEYSPACE.format(ks=self._ks, dc=local_dc)))
         self._s.execute(SimpleStatement(_DDL_JOBS.format(ks=self._ks)))
         self._s.execute(SimpleStatement(_DDL_CHUNKS.format(ks=self._ks)))
+        # ALTER for upgrade path from v0.1 → v0.2 (schema_fingerprint column).
+        # Tolerate AlreadyExists / InvalidRequest by best-effort try.
+        try:
+            self._s.execute(SimpleStatement(_DDL_JOBS_FINGERPRINT.format(ks=self._ks)))
+        except Exception:
+            pass
 
-    def create_job(self, job_id: UUID, table_name: str, total_chunks: int) -> None:
+    def create_job(
+        self,
+        job_id: UUID,
+        table_name: str,
+        total_chunks: int,
+        schema_fingerprint: str | None = None,
+    ) -> None:
         self._s.execute(
             f"INSERT INTO {self._ks}.rekey_jobs "
-            "(job_id, table_name, status, total_chunks, created_at) "
-            "VALUES (%s, %s, %s, %s, %s) IF NOT EXISTS",
-            (job_id, table_name, JobStatus.PENDING.value, total_chunks, datetime.now(UTC)),
+            "(job_id, table_name, status, total_chunks, schema_fingerprint, created_at) "
+            "VALUES (%s, %s, %s, %s, %s, %s) IF NOT EXISTS",
+            (
+                job_id,
+                table_name,
+                JobStatus.PENDING.value,
+                total_chunks,
+                schema_fingerprint,
+                datetime.now(UTC),
+            ),
         )
+
+    def get_schema_fingerprint(self, job_id: UUID, table_name: str) -> str | None:
+        row = self._s.execute(
+            f"SELECT schema_fingerprint FROM {self._ks}.rekey_jobs "
+            "WHERE job_id = %s AND table_name = %s",
+            (job_id, table_name),
+        ).one()
+        if row is None:
+            return None
+        return row.schema_fingerprint
 
     def insert_chunks(self, job_id: UUID, table_name: str, chunks: list[TokenChunk]) -> None:
         stmt = self._s.prepare(

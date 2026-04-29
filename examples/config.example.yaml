@@ -13,15 +13,24 @@ provider:
   type: fernet
   old_key_env: REKEY_OLD_KEY
   new_key_env: REKEY_NEW_KEY
+  old_key_version: v1
   new_key_version: v2
 
 tables:
   - name: users
-    primary_key: [user_id]
+    partition_key: [tenant_id, user_id]   # composite supported
+    clustering_key: [event_time]          # optional
     encrypted_columns: [ssn, email]
     chunks: 64
+    preserve_ttl: true
+    preserve_writetime: true
+    use_lwt_guard: true
+    consistency:
+      read: LOCAL_QUORUM
+      write: LOCAL_QUORUM
+
   - name: accounts
-    primary_key: [account_id]
+    partition_key: [account_id]
     encrypted_columns: [account_number]
     chunks: 256
 

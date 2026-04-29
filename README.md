@@ -49,11 +49,12 @@ pip install 'cassandra-rekey[kms]'
 
 ```bash
 cassandra-rekey init-state --config config.yaml
+cassandra-rekey doctor    --config config.yaml          # read-only pre-flight
 cassandra-rekey plan      --config config.yaml
-cassandra-rekey run       --config config.yaml --workers 16
-cassandra-rekey status    --config config.yaml
-cassandra-rekey pause     --config config.yaml
-cassandra-rekey resume    --config config.yaml
+cassandra-rekey run       --config config.yaml --job-id <uuid> --workers 16
+cassandra-rekey status    --config config.yaml --job-id <uuid>
+cassandra-rekey pause     --config config.yaml --job-id <uuid>
+cassandra-rekey resume    --config config.yaml --job-id <uuid>
 ```
 
 ### Config (`config.yaml`)
@@ -75,11 +76,18 @@ provider:
 
 tables:
   - name: users
-    primary_key: [user_id]
+    partition_key: [tenant_id, user_id]   # composite PK supported
+    clustering_key: [event_time]          # used in UPDATE WHERE
     encrypted_columns: [ssn, email]
     chunks: 256
+    preserve_ttl: true                    # read TTL(col), write USING TTL ?
+    preserve_writetime: true              # read WRITETIME(col), write USING TIMESTAMP ?
+    use_lwt_guard: true                   # IF key_version = old_version
+    consistency:
+      read: LOCAL_QUORUM
+      write: LOCAL_QUORUM
   - name: accounts
-    primary_key: [account_id]
+    partition_key: [account_id]
     encrypted_columns: [account_number]
     chunks: 1024
 
@@ -108,6 +116,30 @@ class MyProvider(EncryptProvider):
 ```
 
 Register via entry point or pass as `provider.module`.
+
+## Cassandra concepts handled
+
+| Concept | Handling |
+|---|---|
+| Composite partition key | Full tuple passed to `token(...)` for chunk scans |
+| Clustering key | Included in UPDATE WHERE so wide partitions update precise rows |
+| TTL | `preserve_ttl: true` reads `TTL(col)` and writes `USING TTL ?` (uses min TTL across encrypted cols of a row) |
+| WRITETIME | `preserve_writetime: true` reads `WRITETIME(col)` and writes `USING TIMESTAMP ?` |
+| Concurrent app writes | `use_lwt_guard: true` adds `IF key_version = <old>` — races are reported, not corrupted |
+| Counters | Rejected at `doctor`/`plan` time — cannot be SET |
+| Encrypted partition/clustering columns | Rejected — requires copy-and-swap, out of scope |
+| Encrypted columns with secondary indexes | Rejected — index would have stale ciphertext after rekey |
+| Tombstones / null rows | Skipped before decrypt attempt |
+| Schema drift mid-rekey | `schema_fingerprint` snapshotted at plan, verified at run; aborts on drift |
+| Consistency level | Per-table `consistency.read` / `consistency.write` (defaults to `LOCAL_QUORUM`) |
+| Multi-DC | Run from one DC; use `LOCAL_QUORUM` reads/writes; do not run repair during the rekey window |
+
+## Out of scope (intentionally)
+
+- Wide-partition cursoring (clustering-key paged scan) — file an issue if you hit OOM on huge partitions
+- Map / set / list / UDT element-wise re-encryption
+- Per-node permit pool
+- Janitor for stuck `RUNNING` chunks (planned)
 
 ## Safety guarantees
 

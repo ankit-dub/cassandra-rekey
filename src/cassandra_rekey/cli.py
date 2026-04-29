@@ -15,6 +15,7 @@ from cassandra_rekey.config import RekeyConfig, load_config
 from cassandra_rekey.crypto import FernetProvider
 from cassandra_rekey.crypto.base import EncryptProvider
 from cassandra_rekey.executor import TableRekeyer, run_table
+from cassandra_rekey.introspect import introspect, validate
 from cassandra_rekey.planner import split_token_range
 from cassandra_rekey.state import JobStatus, StateStore
 
@@ -72,14 +73,59 @@ def plan(
     session = cluster.connect()
     state = StateStore(session, cfg.state.keyspace)
 
+    fatal = False
     for t in cfg.tables:
+        schema = introspect(session, cfg.cluster.keyspace, t.name)
+        problems = validate(schema, t)
+        if problems:
+            console.print(f"[red]{t.name}[/]: schema validation failed")
+            for p in problems:
+                console.print(f"  - {p}")
+            fatal = True
+            continue
         chunks = split_token_range(t.chunks)
-        state.create_job(jid, t.name, len(chunks))
+        state.create_job(jid, t.name, len(chunks), schema_fingerprint=schema.fingerprint())
         state.insert_chunks(jid, t.name, chunks)
-        console.print(f"[cyan]planned[/] {t.name}: {len(chunks)} chunks")
+        console.print(
+            f"[cyan]planned[/] {t.name}: {len(chunks)} chunks, "
+            f"fp={schema.fingerprint()[:12]}"
+        )
+
+    if fatal:
+        cluster.shutdown()
+        raise typer.Exit(code=2)
 
     console.print(f"[bold green]job_id[/] = {jid}")
     cluster.shutdown()
+
+
+@app.command("doctor")
+def doctor(config: Path = typer.Option(..., exists=True, dir_okay=False)) -> None:
+    """Read-only pre-flight: validates each configured table against live schema."""
+    cfg = load_config(config)
+    cluster = _connect(cfg)
+    session = cluster.connect()
+    any_fail = False
+    for t in cfg.tables:
+        try:
+            schema = introspect(session, cfg.cluster.keyspace, t.name)
+        except Exception as e:
+            console.print(f"[red]{t.name}[/]: {e}")
+            any_fail = True
+            continue
+        problems = validate(schema, t)
+        if problems:
+            any_fail = True
+            console.print(f"[red]{t.name}[/]: {len(problems)} issue(s)")
+            for p in problems:
+                console.print(f"  - {p}")
+        else:
+            console.print(
+                f"[green]{t.name}[/]: OK — pk={schema.partition_key} ck={schema.clustering_key}"
+            )
+    cluster.shutdown()
+    if any_fail:
+        raise typer.Exit(code=1)
 
 
 @app.command("run")
@@ -111,6 +157,18 @@ def run(
             if state.is_paused(jid, t.name):
                 console.print(f"[yellow]{t.name}[/]: paused — skipping")
                 continue
+
+            stored_fp = state.get_schema_fingerprint(jid, t.name)
+            if stored_fp is not None:
+                live_fp = introspect(session, cfg.cluster.keyspace, t.name).fingerprint()
+                if live_fp != stored_fp:
+                    console.print(
+                        f"[red]{t.name}[/]: schema drifted since plan "
+                        f"(stored={stored_fp[:12]} live={live_fp[:12]}). "
+                        "Re-plan to a new job_id before continuing."
+                    )
+                    raise typer.Exit(code=3)
+
             pending = state.pending_chunks(jid, t.name)
             if not pending:
                 console.print(f"[yellow]{t.name}[/]: nothing to do")
@@ -119,7 +177,14 @@ def run(
             console.print(f"[cyan]{t.name}[/]: {len(pending)} pending chunks")
             state.set_job_status(jid, t.name, JobStatus.RUNNING)
             rekeyer = TableRekeyer(
-                session, cfg.cluster.keyspace, t, provider, state, cfg.execution, monitor
+                session,
+                cfg.cluster.keyspace,
+                t,
+                provider,
+                state,
+                cfg.execution,
+                old_key_version=cfg.provider.old_key_version,
+                monitor=monitor,
             )
             results = await run_table(
                 rekeyer, jid, t.name, pending, state, monitor, cfg.execution.workers
