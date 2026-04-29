@@ -10,12 +10,13 @@ from cassandra.cluster import Cluster
 from rich.console import Console
 from rich.table import Table
 
+from cassandra_rekey.backpressure import BackpressureMonitor
 from cassandra_rekey.config import RekeyConfig, load_config
 from cassandra_rekey.crypto import FernetProvider
 from cassandra_rekey.crypto.base import EncryptProvider
 from cassandra_rekey.executor import TableRekeyer, run_table
 from cassandra_rekey.planner import split_token_range
-from cassandra_rekey.state import StateStore
+from cassandra_rekey.state import JobStatus, StateStore
 
 app = typer.Typer(help="Zero-downtime, resumable Cassandra re-encryption tool")
 console = Console()
@@ -98,24 +99,77 @@ def run(
     session = cluster.connect()
     state = StateStore(session, cfg.state.keyspace)
 
+    monitor: BackpressureMonitor | None = None
+    if cfg.execution.read_p99_threshold_ms is not None:
+        monitor = BackpressureMonitor(
+            max_permits=cfg.execution.workers,
+            threshold_ms=cfg.execution.read_p99_threshold_ms,
+        )
+
     async def _drive() -> None:
         for t in cfg.tables:
+            if state.is_paused(jid, t.name):
+                console.print(f"[yellow]{t.name}[/]: paused — skipping")
+                continue
             pending = state.pending_chunks(jid, t.name)
             if not pending:
                 console.print(f"[yellow]{t.name}[/]: nothing to do")
+                state.set_job_status(jid, t.name, JobStatus.DONE)
                 continue
             console.print(f"[cyan]{t.name}[/]: {len(pending)} pending chunks")
+            state.set_job_status(jid, t.name, JobStatus.RUNNING)
             rekeyer = TableRekeyer(
-                session, cfg.cluster.keyspace, t, provider, state, cfg.execution
+                session, cfg.cluster.keyspace, t, provider, state, cfg.execution, monitor
             )
-            results = await run_table(rekeyer, jid, pending, cfg.execution.workers)
+            results = await run_table(
+                rekeyer, jid, t.name, pending, state, monitor, cfg.execution.workers
+            )
             total = sum(r.rows_processed for r in results)
             skipped = sum(r.rows_skipped for r in results)
-            console.print(
-                f"[green]{t.name} done[/]: rotated={total}, already-current={skipped}"
-            )
+            paused = any(r.paused for r in results)
+            if paused:
+                console.print(f"[yellow]{t.name} paused[/]: rotated={total}")
+            else:
+                state.set_job_status(jid, t.name, JobStatus.DONE)
+                console.print(
+                    f"[green]{t.name} done[/]: rotated={total}, already-current={skipped}"
+                )
 
     asyncio.run(_drive())
+    cluster.shutdown()
+
+
+@app.command("pause")
+def pause(
+    config: Path = typer.Option(..., exists=True, dir_okay=False),
+    job_id: str = typer.Option(...),
+) -> None:
+    """Mark all tables in the job as PAUSED — workers exit at next chunk boundary."""
+    cfg = load_config(config)
+    jid = UUID(job_id)
+    cluster = _connect(cfg)
+    session = cluster.connect()
+    state = StateStore(session, cfg.state.keyspace)
+    for t in cfg.tables:
+        state.set_job_status(jid, t.name, JobStatus.PAUSED)
+        console.print(f"[yellow]paused[/] {t.name}")
+    cluster.shutdown()
+
+
+@app.command("resume")
+def resume(
+    config: Path = typer.Option(..., exists=True, dir_okay=False),
+    job_id: str = typer.Option(...),
+) -> None:
+    """Flip PAUSED tables back to RUNNING. Run `run` again to drive remaining chunks."""
+    cfg = load_config(config)
+    jid = UUID(job_id)
+    cluster = _connect(cfg)
+    session = cluster.connect()
+    state = StateStore(session, cfg.state.keyspace)
+    for t in cfg.tables:
+        state.set_job_status(jid, t.name, JobStatus.RUNNING)
+        console.print(f"[green]resumed[/] {t.name}")
     cluster.shutdown()
 
 

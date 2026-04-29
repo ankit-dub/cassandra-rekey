@@ -126,8 +126,10 @@ See [docs/architecture.md](docs/architecture.md).
 - [x] Core plan/run/resume
 - [x] Multi-table fan-out
 - [x] Cassandra-backed state store
+- [x] Pause / resume CLI commands
+- [x] Backpressure monitor (EWMA over read latency)
 - [ ] AWS KMS provider
-- [ ] Backpressure monitor (read p99)
+- [ ] Janitor for stuck `RUNNING` chunks
 - [ ] Prometheus metrics endpoint
 - [ ] Web dashboard
 

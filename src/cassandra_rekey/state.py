@@ -166,6 +166,26 @@ class StateStore:
             ),
         )
 
+    def set_job_status(self, job_id: UUID, table_name: str, status: JobStatus) -> None:
+        self._s.execute(
+            f"UPDATE {self._ks}.rekey_jobs SET status = %s "
+            "WHERE job_id = %s AND table_name = %s",
+            (status.value, job_id, table_name),
+        )
+
+    def get_job_status(self, job_id: UUID, table_name: str) -> JobStatus | None:
+        row = self._s.execute(
+            f"SELECT status FROM {self._ks}.rekey_jobs "
+            "WHERE job_id = %s AND table_name = %s",
+            (job_id, table_name),
+        ).one()
+        if row is None:
+            return None
+        return JobStatus(row.status)
+
+    def is_paused(self, job_id: UUID, table_name: str) -> bool:
+        return self.get_job_status(job_id, table_name) == JobStatus.PAUSED
+
     def pending_chunks(self, job_id: UUID, table_name: str) -> list[tuple[int, int, int]]:
         """Returns (chunk_id, start_token, end_token) for chunks still to run."""
         rows = self._s.execute(

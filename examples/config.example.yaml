@@ -30,3 +30,4 @@ execution:
   page_size: 1000
   max_attempts: 3
   dry_run: false
+  read_p99_threshold_ms: 50.0  # null disables backpressure

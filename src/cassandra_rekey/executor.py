@@ -1,11 +1,13 @@
 import asyncio
 import logging
+import time
 from dataclasses import dataclass
 from uuid import UUID
 
 from cassandra.cluster import Session
 from cassandra.query import SimpleStatement
 
+from cassandra_rekey.backpressure import BackpressureMonitor
 from cassandra_rekey.config import ExecutionConfig, TableConfig
 from cassandra_rekey.crypto.base import EncryptProvider
 from cassandra_rekey.planner import MURMUR3_MAX
@@ -19,6 +21,7 @@ class ChunkResult:
     chunk_id: int
     rows_processed: int
     rows_skipped: int
+    paused: bool = False
 
 
 class TableRekeyer:
@@ -32,6 +35,7 @@ class TableRekeyer:
         provider: EncryptProvider,
         state: StateStore,
         exec_cfg: ExecutionConfig,
+        monitor: BackpressureMonitor | None = None,
     ) -> None:
         self._s = session
         self._ks = keyspace
@@ -39,6 +43,7 @@ class TableRekeyer:
         self._provider = provider
         self._state = state
         self._cfg = exec_cfg
+        self._monitor = monitor
         self._pk_cols = ", ".join(table.primary_key)
         self._enc_cols = list(table.encrypted_columns)
         self._select_cols = (
@@ -69,6 +74,10 @@ class TableRekeyer:
         start_token: int,
         end_token: int,
     ) -> ChunkResult:
+        if self._state.is_paused(job_id, self._table.name):
+            log.info("chunk %s skipped — job paused", chunk_id)
+            return ChunkResult(chunk_id=chunk_id, rows_processed=0, rows_skipped=0, paused=True)
+
         if not self._state.claim_chunk(job_id, self._table.name, chunk_id):
             log.debug("chunk %s already claimed", chunk_id)
             return ChunkResult(chunk_id=chunk_id, rows_processed=0, rows_skipped=0)
@@ -84,9 +93,12 @@ class TableRekeyer:
 
         try:
             stmt = SimpleStatement(select_sql, fetch_size=self._cfg.page_size)
+            t0 = time.perf_counter()
             result = await loop.run_in_executor(
                 None, lambda: self._s.execute(stmt, (start_token, end_token))
             )
+            self._record_latency(t0)
+
             for row in result:
                 if getattr(row, "key_version", None) == target_version:
                     rows_skipped += 1
@@ -103,12 +115,14 @@ class TableRekeyer:
 
                 if not self._cfg.dry_run:
                     pk_values = [getattr(row, c) for c in self._table.primary_key]
+                    t1 = time.perf_counter()
                     await loop.run_in_executor(
                         None,
                         lambda v=new_values, p=pk_values: self._s.execute(
                             update_sql, (*v, target_version, *p)
                         ),
                     )
+                    self._record_latency(t1)
                 rows_processed += 1
 
             self._state.finish_chunk(job_id, self._table.name, chunk_id, rows_processed)
@@ -127,17 +141,48 @@ class TableRekeyer:
             )
             raise
 
+    def _record_latency(self, started_at: float) -> None:
+        if self._monitor is not None:
+            self._monitor.record((time.perf_counter() - started_at) * 1000.0)
+
 
 async def run_table(
     rekeyer: TableRekeyer,
     job_id: UUID,
+    table_name: str,
     pending: list[tuple[int, int, int]],
+    state: StateStore,
+    monitor: BackpressureMonitor | None,
     workers: int,
 ) -> list[ChunkResult]:
+    """Drives chunks through a permit-bounded worker pool, honoring pause + backpressure."""
     sem = asyncio.Semaphore(workers)
+    results: list[ChunkResult] = []
 
     async def _bound(c: tuple[int, int, int]) -> ChunkResult:
         async with sem:
+            if state.is_paused(job_id, table_name):
+                return ChunkResult(chunk_id=c[0], rows_processed=0, rows_skipped=0, paused=True)
+            await _await_permits(monitor, workers)
             return await rekeyer.run_chunk(job_id, c[0], c[1], c[2])
 
-    return await asyncio.gather(*[_bound(c) for c in pending], return_exceptions=False)
+    for batch in _batches(pending, workers):
+        coros = [_bound(c) for c in batch]
+        results.extend(await asyncio.gather(*coros, return_exceptions=False))
+        if state.is_paused(job_id, table_name):
+            log.info("table %s paused — stopping batch loop", table_name)
+            break
+    return results
+
+
+async def _await_permits(monitor: BackpressureMonitor | None, max_permits: int) -> None:
+    if monitor is None:
+        return
+    while monitor.permits() < 1:
+        await asyncio.sleep(0.5)
+
+
+def _batches(items: list[tuple[int, int, int]], size: int) -> list[list[tuple[int, int, int]]]:
+    if size < 1:
+        size = 1
+    return [items[i : i + size] for i in range(0, len(items), size)]

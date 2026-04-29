@@ -44,6 +44,7 @@ class ExecutionConfig(BaseModel):
     page_size: int = 1000
     max_attempts: int = 3
     dry_run: bool = False
+    read_p99_threshold_ms: float | None = None  # enables backpressure when set
 
 
 class RekeyConfig(BaseModel):
