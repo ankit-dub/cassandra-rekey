@@ -1,0 +1,150 @@
+import asyncio
+import logging
+import os
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import typer
+from cassandra.auth import PlainTextAuthProvider
+from cassandra.cluster import Cluster
+from rich.console import Console
+from rich.table import Table
+
+from cassandra_rekey.config import RekeyConfig, load_config
+from cassandra_rekey.crypto import FernetProvider
+from cassandra_rekey.crypto.base import EncryptProvider
+from cassandra_rekey.executor import TableRekeyer, run_table
+from cassandra_rekey.planner import split_token_range
+from cassandra_rekey.state import StateStore
+
+app = typer.Typer(help="Zero-downtime, resumable Cassandra re-encryption tool")
+console = Console()
+log = logging.getLogger(__name__)
+
+
+def _connect(cfg: RekeyConfig) -> Cluster:
+    auth = None
+    if cfg.cluster.username and cfg.cluster.password:
+        auth = PlainTextAuthProvider(cfg.cluster.username, cfg.cluster.password)
+    return Cluster(
+        contact_points=cfg.cluster.contact_points,
+        port=cfg.cluster.port,
+        auth_provider=auth,
+    )
+
+
+def _build_provider(cfg: RekeyConfig) -> EncryptProvider:
+    p = cfg.provider
+    if p.type == "fernet":
+        if not p.old_key_env or not p.new_key_env:
+            raise typer.BadParameter("fernet provider requires old_key_env and new_key_env")
+        old = os.environ.get(p.old_key_env)
+        new = os.environ.get(p.new_key_env)
+        if not old or not new:
+            raise typer.BadParameter("fernet keys missing from environment")
+        return FernetProvider(old.encode(), new.encode(), p.new_key_version)
+    raise typer.BadParameter(f"unknown provider type: {p.type}")
+
+
+@app.command("init-state")
+def init_state(config: Path = typer.Option(..., exists=True, dir_okay=False)) -> None:
+    """Create the rekey_meta keyspace and tables if missing."""
+    cfg = load_config(config)
+    cluster = _connect(cfg)
+    session = cluster.connect()
+    state = StateStore(session, cfg.state.keyspace)
+    state.init_schema(cfg.cluster.local_dc)
+    console.print(f"[green]initialized[/] state keyspace [bold]{cfg.state.keyspace}[/]")
+    cluster.shutdown()
+
+
+@app.command("plan")
+def plan(
+    config: Path = typer.Option(..., exists=True, dir_okay=False),
+    job_id: str | None = typer.Option(None, help="Reuse an existing job id (UUID)"),
+) -> None:
+    """Persist a per-table chunk plan to the state store."""
+    cfg = load_config(config)
+    jid = UUID(job_id) if job_id else uuid4()
+
+    cluster = _connect(cfg)
+    session = cluster.connect()
+    state = StateStore(session, cfg.state.keyspace)
+
+    for t in cfg.tables:
+        chunks = split_token_range(t.chunks)
+        state.create_job(jid, t.name, len(chunks))
+        state.insert_chunks(jid, t.name, chunks)
+        console.print(f"[cyan]planned[/] {t.name}: {len(chunks)} chunks")
+
+    console.print(f"[bold green]job_id[/] = {jid}")
+    cluster.shutdown()
+
+
+@app.command("run")
+def run(
+    config: Path = typer.Option(..., exists=True, dir_okay=False),
+    job_id: str = typer.Option(..., help="Job UUID from `plan`"),
+    workers: int | None = typer.Option(None, help="Override execution.workers"),
+) -> None:
+    """Execute pending chunks for the given job."""
+    cfg = load_config(config)
+    if workers is not None:
+        cfg.execution.workers = workers
+    jid = UUID(job_id)
+    provider = _build_provider(cfg)
+
+    cluster = _connect(cfg)
+    session = cluster.connect()
+    state = StateStore(session, cfg.state.keyspace)
+
+    async def _drive() -> None:
+        for t in cfg.tables:
+            pending = state.pending_chunks(jid, t.name)
+            if not pending:
+                console.print(f"[yellow]{t.name}[/]: nothing to do")
+                continue
+            console.print(f"[cyan]{t.name}[/]: {len(pending)} pending chunks")
+            rekeyer = TableRekeyer(
+                session, cfg.cluster.keyspace, t, provider, state, cfg.execution
+            )
+            results = await run_table(rekeyer, jid, pending, cfg.execution.workers)
+            total = sum(r.rows_processed for r in results)
+            skipped = sum(r.rows_skipped for r in results)
+            console.print(
+                f"[green]{t.name} done[/]: rotated={total}, already-current={skipped}"
+            )
+
+    asyncio.run(_drive())
+    cluster.shutdown()
+
+
+@app.command("status")
+def status(
+    config: Path = typer.Option(..., exists=True, dir_okay=False),
+    job_id: str = typer.Option(...),
+) -> None:
+    """Show per-table chunk counts by status."""
+    cfg = load_config(config)
+    jid = UUID(job_id)
+    cluster = _connect(cfg)
+    session = cluster.connect()
+    state = StateStore(session, cfg.state.keyspace)
+
+    table = Table(title=f"job {jid}")
+    table.add_column("table")
+    table.add_column("PENDING", justify="right")
+    table.add_column("RUNNING", justify="right")
+    table.add_column("DONE", justify="right", style="green")
+    table.add_column("FAILED", justify="right", style="red")
+    for t in cfg.tables:
+        c = state.job_progress(jid, t.name)
+        table.add_row(
+            t.name, str(c["PENDING"]), str(c["RUNNING"]), str(c["DONE"]), str(c["FAILED"])
+        )
+    console.print(table)
+    cluster.shutdown()
+
+
+if __name__ == "__main__":
+    app()

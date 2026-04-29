@@ -1,0 +1,32 @@
+cluster:
+  contact_points: [127.0.0.1]
+  port: 9042
+  local_dc: datacenter1
+  keyspace: app_data
+  # username: cassandra
+  # password: cassandra
+
+state:
+  keyspace: rekey_meta
+
+provider:
+  type: fernet
+  old_key_env: REKEY_OLD_KEY
+  new_key_env: REKEY_NEW_KEY
+  new_key_version: v2
+
+tables:
+  - name: users
+    primary_key: [user_id]
+    encrypted_columns: [ssn, email]
+    chunks: 64
+  - name: accounts
+    primary_key: [account_id]
+    encrypted_columns: [account_number]
+    chunks: 256
+
+execution:
+  workers: 8
+  page_size: 1000
+  max_attempts: 3
+  dry_run: false

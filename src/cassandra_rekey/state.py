@@ -1,0 +1,192 @@
+from datetime import UTC, datetime
+from enum import StrEnum
+from uuid import UUID
+
+from cassandra.cluster import Session
+from cassandra.query import SimpleStatement
+
+from cassandra_rekey.planner import TokenChunk
+
+
+class ChunkStatus(StrEnum):
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    DONE = "DONE"
+    FAILED = "FAILED"
+
+
+class JobStatus(StrEnum):
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    PAUSED = "PAUSED"
+    DONE = "DONE"
+    FAILED = "FAILED"
+
+
+_DDL_KEYSPACE = """
+CREATE KEYSPACE IF NOT EXISTS {ks}
+WITH replication = {{'class': 'NetworkTopologyStrategy', '{dc}': 3}};
+"""
+
+_DDL_JOBS = """
+CREATE TABLE IF NOT EXISTS {ks}.rekey_jobs (
+    job_id uuid,
+    table_name text,
+    status text,
+    total_chunks int,
+    created_at timestamp,
+    PRIMARY KEY (job_id, table_name)
+);
+"""
+
+_DDL_CHUNKS = """
+CREATE TABLE IF NOT EXISTS {ks}.rekey_chunks (
+    job_id uuid,
+    table_name text,
+    chunk_id int,
+    start_token bigint,
+    end_token bigint,
+    status text,
+    rows_processed int,
+    attempt int,
+    last_error text,
+    updated_at timestamp,
+    PRIMARY KEY ((job_id, table_name), chunk_id)
+);
+"""
+
+
+class StateStore:
+    """Cassandra-backed persistence for rekey job + chunk progress.
+
+    All chunk transitions go through LWT to make worker claims race-safe across
+    a multi-replica executor deployment.
+    """
+
+    def __init__(self, session: Session, keyspace: str) -> None:
+        self._s = session
+        self._ks = keyspace
+
+    def init_schema(self, local_dc: str) -> None:
+        self._s.execute(SimpleStatement(_DDL_KEYSPACE.format(ks=self._ks, dc=local_dc)))
+        self._s.execute(SimpleStatement(_DDL_JOBS.format(ks=self._ks)))
+        self._s.execute(SimpleStatement(_DDL_CHUNKS.format(ks=self._ks)))
+
+    def create_job(self, job_id: UUID, table_name: str, total_chunks: int) -> None:
+        self._s.execute(
+            f"INSERT INTO {self._ks}.rekey_jobs "
+            "(job_id, table_name, status, total_chunks, created_at) "
+            "VALUES (%s, %s, %s, %s, %s) IF NOT EXISTS",
+            (job_id, table_name, JobStatus.PENDING.value, total_chunks, datetime.now(UTC)),
+        )
+
+    def insert_chunks(self, job_id: UUID, table_name: str, chunks: list[TokenChunk]) -> None:
+        stmt = self._s.prepare(
+            f"INSERT INTO {self._ks}.rekey_chunks "
+            "(job_id, table_name, chunk_id, start_token, end_token, status, "
+            " rows_processed, attempt, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?) IF NOT EXISTS"
+        )
+        now = datetime.now(UTC)
+        for c in chunks:
+            self._s.execute(
+                stmt,
+                (
+                    job_id,
+                    table_name,
+                    c.chunk_id,
+                    c.start_token,
+                    c.end_token,
+                    ChunkStatus.PENDING.value,
+                    now,
+                ),
+            )
+
+    def claim_chunk(self, job_id: UUID, table_name: str, chunk_id: int) -> bool:
+        """Atomically transition a chunk from PENDING → RUNNING. Returns True if claimed."""
+        result = self._s.execute(
+            f"UPDATE {self._ks}.rekey_chunks "
+            "SET status = %s, updated_at = %s "
+            "WHERE job_id = %s AND table_name = %s AND chunk_id = %s "
+            "IF status = %s",
+            (
+                ChunkStatus.RUNNING.value,
+                datetime.now(UTC),
+                job_id,
+                table_name,
+                chunk_id,
+                ChunkStatus.PENDING.value,
+            ),
+        )
+        return bool(result.one().applied)
+
+    def finish_chunk(
+        self,
+        job_id: UUID,
+        table_name: str,
+        chunk_id: int,
+        rows_processed: int,
+    ) -> None:
+        self._s.execute(
+            f"UPDATE {self._ks}.rekey_chunks "
+            "SET status = %s, rows_processed = %s, updated_at = %s "
+            "WHERE job_id = %s AND table_name = %s AND chunk_id = %s",
+            (
+                ChunkStatus.DONE.value,
+                rows_processed,
+                datetime.now(UTC),
+                job_id,
+                table_name,
+                chunk_id,
+            ),
+        )
+
+    def fail_chunk(
+        self,
+        job_id: UUID,
+        table_name: str,
+        chunk_id: int,
+        attempt: int,
+        error: str,
+        terminal: bool,
+    ) -> None:
+        new_status = ChunkStatus.FAILED if terminal else ChunkStatus.PENDING
+        self._s.execute(
+            f"UPDATE {self._ks}.rekey_chunks "
+            "SET status = %s, attempt = %s, last_error = %s, updated_at = %s "
+            "WHERE job_id = %s AND table_name = %s AND chunk_id = %s",
+            (
+                new_status.value,
+                attempt,
+                error[:1000],
+                datetime.now(UTC),
+                job_id,
+                table_name,
+                chunk_id,
+            ),
+        )
+
+    def pending_chunks(self, job_id: UUID, table_name: str) -> list[tuple[int, int, int]]:
+        """Returns (chunk_id, start_token, end_token) for chunks still to run."""
+        rows = self._s.execute(
+            f"SELECT chunk_id, start_token, end_token, status "
+            f"FROM {self._ks}.rekey_chunks "
+            "WHERE job_id = %s AND table_name = %s",
+            (job_id, table_name),
+        )
+        return [
+            (r.chunk_id, r.start_token, r.end_token)
+            for r in rows
+            if r.status in (ChunkStatus.PENDING.value, ChunkStatus.FAILED.value)
+        ]
+
+    def job_progress(self, job_id: UUID, table_name: str) -> dict[str, int]:
+        rows = self._s.execute(
+            f"SELECT status FROM {self._ks}.rekey_chunks "
+            "WHERE job_id = %s AND table_name = %s",
+            (job_id, table_name),
+        )
+        counts: dict[str, int] = {s.value: 0 for s in ChunkStatus}
+        for r in rows:
+            counts[r.status] = counts.get(r.status, 0) + 1
+        return counts

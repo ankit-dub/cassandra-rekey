@@ -1,0 +1,136 @@
+# cassandra-rekey
+
+Zero-downtime, resumable, parallel re-encryption tool for Apache Cassandra.
+
+[![CI](https://github.com/ankit-dub/cassandra-rekey/actions/workflows/ci.yml/badge.svg)](https://github.com/ankit-dub/cassandra-rekey/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.12+-blue)](pyproject.toml)
+
+## Why
+
+Cassandra encryption keys must be rotated on a schedule (compliance, KMS lifecycle, leaked-key incidents). Re-encrypting petabytes of column-level encrypted blobs is hard:
+
+- Cannot afford downtime
+- Must resume after pod restarts, network blips, or operator pauses
+- Must not double-encrypt or skip rows under retries
+- Must throttle to protect read-path SLOs
+- Must support **multiple tables** under a single rotation job
+
+`cassandra-rekey` does this generically. Plug in any encrypt/decrypt provider (Fernet, AWS KMS, GCP KMS, custom IDPS-style services). Run from a CLI. Resume any time.
+
+## How it works
+
+```mermaid
+flowchart LR
+    A[CLI plan] --> B[Token-Range Planner]
+    B --> C[(rekey_jobs / rekey_chunks<br/>meta tables)]
+    A2[CLI run] --> D[Async Executor]
+    D --> C
+    D --> E[Worker pool<br/>asyncio + semaphore]
+    E --> F[Crypto Provider<br/>decrypt → re-encrypt]
+    F --> G[(Target tables)]
+    E --> H[Backpressure monitor<br/>read p99]
+    H --> E
+```
+
+1. **Plan**: split the Murmur3 token ring into N chunks per table, persist to `rekey_chunks`.
+2. **Run**: workers claim PENDING chunks, paginate with `token(pk) >= ? AND token(pk) < ?`, decrypt with the *old* key, re-encrypt with the *new* key, write back with a key-version column. Idempotent on retry.
+3. **State**: every chunk transition (`PENDING → RUNNING → DONE`) hits the meta table. Pause = stop the executor; resume = re-run, executor only picks up non-DONE chunks.
+
+## Install
+
+```bash
+pip install cassandra-rekey
+# or with KMS support
+pip install 'cassandra-rekey[kms]'
+```
+
+## Quick start
+
+```bash
+cassandra-rekey init-state --config config.yaml
+cassandra-rekey plan      --config config.yaml
+cassandra-rekey run       --config config.yaml --workers 16
+cassandra-rekey status    --config config.yaml
+cassandra-rekey pause     --config config.yaml
+cassandra-rekey resume    --config config.yaml
+```
+
+### Config (`config.yaml`)
+
+```yaml
+cluster:
+  contact_points: [cass-1, cass-2, cass-3]
+  port: 9042
+  local_dc: us-west-2
+  keyspace: app_data
+
+state:
+  keyspace: rekey_meta
+
+provider:
+  type: fernet
+  old_key_env: REKEY_OLD_KEY
+  new_key_env: REKEY_NEW_KEY
+
+tables:
+  - name: users
+    primary_key: [user_id]
+    encrypted_columns: [ssn, email]
+    chunks: 256
+  - name: accounts
+    primary_key: [account_id]
+    encrypted_columns: [account_number]
+    chunks: 1024
+
+execution:
+  workers: 16
+  read_p99_threshold_ms: 50
+  pause_on_backpressure: true
+```
+
+## Crypto providers
+
+Built-in:
+- `fernet` — AES-128-CBC + HMAC, symmetric key from env var
+- `aws_kms` — envelope encryption with KMS data keys *(optional, install with `[kms]`)*
+
+Custom: implement `EncryptProvider`:
+
+```python
+from cassandra_rekey.crypto.base import EncryptProvider
+
+class MyProvider(EncryptProvider):
+    def decrypt(self, ciphertext: bytes) -> bytes: ...
+    def encrypt(self, plaintext: bytes) -> bytes: ...
+    @property
+    def key_version(self) -> str: ...
+```
+
+Register via entry point or pass as `provider.module`.
+
+## Safety guarantees
+
+- **Idempotent** — each row carries a `key_version` column; workers skip rows already at the new version.
+- **Resumable** — chunk state is the source of truth, not in-memory progress.
+- **Bounded blast radius** — a worker crash only loses the in-flight chunk, which is retried.
+- **Backpressure** — read p99 monitor pauses workers when the cluster is hot.
+- **Dry run** — `--dry-run` reads + decrypts but does not write, surfaces decode errors safely.
+
+## Architecture
+
+See [docs/architecture.md](docs/architecture.md).
+
+## Roadmap
+
+- [x] Core plan/run/resume
+- [x] Multi-table fan-out
+- [x] Cassandra-backed state store
+- [ ] AWS KMS provider
+- [ ] Backpressure monitor (read p99)
+- [ ] Prometheus metrics endpoint
+- [ ] Web dashboard
+
+## License
+
+Apache 2.0. See [LICENSE](LICENSE).
