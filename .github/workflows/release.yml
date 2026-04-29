@@ -1,0 +1,53 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  id-token: write  # required for PyPI Trusted Publisher (OIDC)
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/cassandra-rekey
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          version: "latest"
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Verify tag matches package version
+        run: |
+          TAG="${GITHUB_REF##*/}"
+          VERSION=$(uv run python -c "import cassandra_rekey; print('v' + cassandra_rekey.__version__)")
+          if [ "$TAG" != "$VERSION" ]; then
+            echo "Tag $TAG does not match package version $VERSION" >&2
+            exit 1
+          fi
+
+      - name: Run unit tests
+        run: |
+          uv sync --extra dev
+          uv run pytest -m "not integration"
+
+      - name: Build distributions
+        run: uv build
+
+      - name: Verify distributions
+        run: uv run --with twine twine check dist/*
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          # No password / token: relies on PyPI Trusted Publisher OIDC.

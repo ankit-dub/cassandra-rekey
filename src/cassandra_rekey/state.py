@@ -220,6 +220,51 @@ class StateStore:
     def is_paused(self, job_id: UUID, table_name: str) -> bool:
         return self.get_job_status(job_id, table_name) == JobStatus.PAUSED
 
+    def reclaim_stuck_chunks(
+        self,
+        job_id: UUID,
+        table_name: str,
+        stuck_after_seconds: int,
+    ) -> int:
+        """Transition chunks RUNNING for too long back to PENDING. Returns count reclaimed.
+
+        ``updated_at`` is the contract: the executor refreshes it on claim, and a
+        chunk that has not been touched within ``stuck_after_seconds`` is assumed
+        orphaned by a crashed worker.
+        """
+        from datetime import timedelta
+
+        now = datetime.now(UTC)
+        cutoff = now - timedelta(seconds=stuck_after_seconds)
+        rows = self._s.execute(
+            f"SELECT chunk_id, status, updated_at FROM {self._ks}.rekey_chunks "
+            "WHERE job_id = %s AND table_name = %s",
+            (job_id, table_name),
+        )
+        reclaimed = 0
+        for r in rows:
+            if r.status != ChunkStatus.RUNNING.value:
+                continue
+            if r.updated_at is None or r.updated_at >= cutoff:
+                continue
+            result = self._s.execute(
+                f"UPDATE {self._ks}.rekey_chunks "
+                "SET status = %s, updated_at = %s "
+                "WHERE job_id = %s AND table_name = %s AND chunk_id = %s "
+                "IF status = %s",
+                (
+                    ChunkStatus.PENDING.value,
+                    now,
+                    job_id,
+                    table_name,
+                    r.chunk_id,
+                    ChunkStatus.RUNNING.value,
+                ),
+            )
+            if result.one().applied:
+                reclaimed += 1
+        return reclaimed
+
     def pending_chunks(self, job_id: UUID, table_name: str) -> list[tuple[int, int, int]]:
         """Returns (chunk_id, start_token, end_token) for chunks still to run."""
         rows = self._s.execute(

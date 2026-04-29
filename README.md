@@ -3,6 +3,7 @@
 Zero-downtime, resumable, parallel re-encryption tool for Apache Cassandra.
 
 [![CI](https://github.com/ankit-dub/cassandra-rekey/actions/workflows/ci.yml/badge.svg)](https://github.com/ankit-dub/cassandra-rekey/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/cassandra-rekey.svg)](https://pypi.org/project/cassandra-rekey/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.12+-blue)](pyproject.toml)
 
@@ -160,10 +161,17 @@ See [docs/architecture.md](docs/architecture.md).
 - [x] Cassandra-backed state store
 - [x] Pause / resume CLI commands
 - [x] Backpressure monitor (EWMA over read latency)
-- [ ] AWS KMS provider
-- [ ] Janitor for stuck `RUNNING` chunks
+- [x] AWS KMS provider (envelope encryption)
+- [x] Janitor for stuck `RUNNING` chunks
+- [x] testcontainers integration test
 - [ ] Prometheus metrics endpoint
 - [ ] Web dashboard
+
+## Releasing
+
+See [docs/release.md](docs/release.md). Releases are triggered by pushing a
+`vX.Y.Z` tag; the workflow uses PyPI Trusted Publisher OIDC, so no API token
+is stored in GitHub.
 
 ## License
 

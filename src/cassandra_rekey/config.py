@@ -20,8 +20,14 @@ class StateConfig(BaseModel):
 
 class ProviderConfig(BaseModel):
     type: str = "fernet"
+    # fernet
     old_key_env: str | None = None
     new_key_env: str | None = None
+    # aws_kms
+    old_cmk_arn: str | None = None
+    new_cmk_arn: str | None = None
+    aws_region: str | None = None
+    # common
     new_key_version: str = "v2"
     old_key_version: str = "v1"
     module: str | None = None  # for custom providers
@@ -101,6 +107,7 @@ class ExecutionConfig(BaseModel):
     max_attempts: int = 3
     dry_run: bool = False
     read_p99_threshold_ms: float | None = None  # enables backpressure when set
+    stuck_chunk_seconds: int = 600  # RUNNING longer than this is treated as orphaned
 
 
 class RekeyConfig(BaseModel):

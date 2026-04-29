@@ -45,6 +45,25 @@ def _build_provider(cfg: RekeyConfig) -> EncryptProvider:
         if not old or not new:
             raise typer.BadParameter("fernet keys missing from environment")
         return FernetProvider(old.encode(), new.encode(), p.new_key_version)
+    if p.type == "aws_kms":
+        if not p.old_cmk_arn or not p.new_cmk_arn:
+            raise typer.BadParameter("aws_kms provider requires old_cmk_arn and new_cmk_arn")
+        try:
+            from cassandra_rekey.crypto.aws_kms import AwsKmsProvider
+        except ImportError as e:
+            raise typer.BadParameter(
+                "aws_kms provider unavailable. Install with: pip install 'cassandra-rekey[kms]'"
+            ) from e
+        kms_client = None
+        if p.aws_region:
+            import boto3
+            kms_client = boto3.client("kms", region_name=p.aws_region)
+        return AwsKmsProvider(
+            old_cmk_arn=p.old_cmk_arn,
+            new_cmk_arn=p.new_cmk_arn,
+            new_key_version=p.new_key_version,
+            kms_client=kms_client,
+        )
     raise typer.BadParameter(f"unknown provider type: {p.type}")
 
 
@@ -152,6 +171,14 @@ def run(
             threshold_ms=cfg.execution.read_p99_threshold_ms,
         )
 
+    # Reclaim chunks abandoned by a previous run (crashed worker).
+    for t in cfg.tables:
+        n = state.reclaim_stuck_chunks(
+            jid, t.name, cfg.execution.stuck_chunk_seconds
+        )
+        if n:
+            console.print(f"[yellow]reclaimed[/] {t.name}: {n} stuck chunks")
+
     async def _drive() -> None:
         for t in cfg.tables:
             if state.is_paused(jid, t.name):
@@ -201,6 +228,31 @@ def run(
                 )
 
     asyncio.run(_drive())
+    cluster.shutdown()
+
+
+@app.command("janitor")
+def janitor(
+    config: Path = typer.Option(..., exists=True, dir_okay=False),
+    job_id: str = typer.Option(...),
+    stuck_after_seconds: int = typer.Option(
+        600, help="RUNNING chunks idle longer than this are reclaimed"
+    ),
+) -> None:
+    """Reclaim chunks stuck in RUNNING (e.g. from a crashed worker) back to PENDING."""
+    cfg = load_config(config)
+    jid = UUID(job_id)
+    cluster = _connect(cfg)
+    session = cluster.connect()
+    state = StateStore(session, cfg.state.keyspace)
+    total = 0
+    for t in cfg.tables:
+        n = state.reclaim_stuck_chunks(jid, t.name, stuck_after_seconds)
+        if n:
+            console.print(f"[yellow]reclaimed[/] {t.name}: {n} chunks")
+            total += n
+    if total == 0:
+        console.print("[green]nothing stuck[/]")
     cluster.shutdown()
 
 
