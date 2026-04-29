@@ -4,8 +4,11 @@ Zero-downtime, resumable, parallel re-encryption tool for Apache Cassandra.
 
 [![CI](https://github.com/ankit-dub/cassandra-rekey/actions/workflows/ci.yml/badge.svg)](https://github.com/ankit-dub/cassandra-rekey/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/cassandra-rekey.svg)](https://pypi.org/project/cassandra-rekey/)
-[![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.12+-blue)](pyproject.toml)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
+[![Blog](https://img.shields.io/badge/blog-Medium-black)](https://medium.com/p/1ad8c3de0773)
+
+> 📝 **Read the story behind the project**: [I Open-Sourced a Tool to Rotate Cassandra Encryption Keys Without Downtime](https://medium.com/p/1ad8c3de0773)
 
 ## Why
 
@@ -49,14 +52,25 @@ pip install 'cassandra-rekey[kms]'
 ## Quick start
 
 ```bash
-cassandra-rekey init-state --config config.yaml
-cassandra-rekey doctor    --config config.yaml          # read-only pre-flight
-cassandra-rekey plan      --config config.yaml
-cassandra-rekey run       --config config.yaml --job-id <uuid> --workers 16
-cassandra-rekey status    --config config.yaml --job-id <uuid>
-cassandra-rekey pause     --config config.yaml --job-id <uuid>
-cassandra-rekey resume    --config config.yaml --job-id <uuid>
+cassandra-rekey init-state --config config.yaml                                # one-time setup
+cassandra-rekey doctor     --config config.yaml                                # read-only pre-flight
+cassandra-rekey plan       --config config.yaml                                # emits a job_id
+cassandra-rekey run        --config config.yaml --job-id <uuid> --workers 16
+cassandra-rekey status     --config config.yaml --job-id <uuid>
+cassandra-rekey pause      --config config.yaml --job-id <uuid>
+cassandra-rekey resume     --config config.yaml --job-id <uuid>
+cassandra-rekey janitor    --config config.yaml --job-id <uuid>                # reclaim crashed chunks
 ```
+
+| Command | Purpose |
+|---|---|
+| `init-state` | Create the `rekey_meta` keyspace + `rekey_jobs` / `rekey_chunks` tables |
+| `doctor` | Validate every configured table against live schema. Read-only |
+| `plan` | Split each table's token ring into chunks, persist plan + schema fingerprint |
+| `run` | Drive PENDING chunks to DONE. Auto-runs janitor on startup |
+| `status` | Per-table chunk counts by status |
+| `pause` / `resume` | Flip the job status flag — workers exit / restart at batch boundaries |
+| `janitor` | Reclaim chunks stuck in RUNNING (e.g. crashed worker) back to PENDING |
 
 ### Config (`config.yaml`)
 
@@ -94,8 +108,9 @@ tables:
 
 execution:
   workers: 16
-  read_p99_threshold_ms: 50
-  pause_on_backpressure: true
+  page_size: 1000
+  read_p99_threshold_ms: 50.0       # null disables backpressure
+  stuck_chunk_seconds: 600          # janitor cutoff for orphaned RUNNING chunks
 ```
 
 ## Crypto providers
@@ -139,8 +154,9 @@ Register via entry point or pass as `provider.module`.
 
 - Wide-partition cursoring (clustering-key paged scan) — file an issue if you hit OOM on huge partitions
 - Map / set / list / UDT element-wise re-encryption
-- Per-node permit pool
-- Janitor for stuck `RUNNING` chunks (planned)
+- Per-node permit pool (token-aware routing)
+- Prometheus metrics endpoint (planned)
+- Web dashboard (planned)
 
 ## Safety guarantees
 
@@ -172,6 +188,22 @@ See [docs/architecture.md](docs/architecture.md).
 See [docs/release.md](docs/release.md). Releases are triggered by pushing a
 `vX.Y.Z` tag; the workflow uses PyPI Trusted Publisher OIDC, so no API token
 is stored in GitHub.
+
+## Read more
+
+- [Medium write-up](https://medium.com/p/1ad8c3de0773) — the story, design tradeoffs, why each guardrail exists
+- [Architecture deep-dive](docs/architecture.md) — components, failure modes, concurrency model
+- [Release runbook](docs/release.md) — PyPI Trusted Publisher OIDC setup
+
+## Contributing
+
+Issues and PRs welcome. Especially helpful:
+
+- Edge cases on tables with wide partitions (10M+ rows in one partition)
+- Real-world numbers from production rekey jobs (rows/s, cluster size, compaction impact)
+- Provider implementations beyond Fernet + AWS KMS (GCP KMS, HashiCorp Vault, custom HSMs)
+
+If this saved you a 2 AM page, ⭐ the repo.
 
 ## License
 
