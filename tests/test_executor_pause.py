@@ -1,6 +1,5 @@
 """Logic tests for executor pause behaviour using fake state + rekeyer."""
 
-import asyncio
 from unittest.mock import MagicMock
 from uuid import uuid4
 
@@ -59,7 +58,7 @@ async def test_run_table_stops_at_batch_boundary_after_pause():
     pause_state = MagicMock(wraps=state)
     pause_state.is_paused.side_effect = [False, False, False, True, True, True, True]
 
-    results = await run_table(
+    await run_table(
         rekeyer=rekeyer,  # type: ignore[arg-type]
         job_id=uuid4(),
         table_name="t",

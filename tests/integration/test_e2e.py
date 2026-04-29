@@ -138,7 +138,11 @@ def test_full_rekey_flow(session: Session, cassandra_container: tuple[str, int])
 
     # Every row must now decrypt under the new key + carry key_version=v2.
     new_cipher = Fernet(new_key)
-    rows = list(session.execute(f"SELECT tenant_id, user_id, ssn, email, key_version FROM {APP_KS}.{TABLE}"))
+    rows = list(
+        session.execute(
+            f"SELECT tenant_id, user_id, ssn, email, key_version FROM {APP_KS}.{TABLE}"
+        )
+    )
     assert len(rows) == ROW_COUNT
     by_pk = {(r.tenant_id, r.user_id): r for r in rows}
     for tid, uid, ssn_pt, email_pt in expected:

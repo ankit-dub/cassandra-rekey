@@ -1,3 +1,4 @@
+import contextlib
 from datetime import UTC, datetime
 from enum import StrEnum
 from uuid import UUID
@@ -78,10 +79,8 @@ class StateStore:
         self._s.execute(SimpleStatement(_DDL_CHUNKS.format(ks=self._ks)))
         # ALTER for upgrade path from v0.1 → v0.2 (schema_fingerprint column).
         # Tolerate AlreadyExists / InvalidRequest by best-effort try.
-        try:
+        with contextlib.suppress(Exception):
             self._s.execute(SimpleStatement(_DDL_JOBS_FINGERPRINT.format(ks=self._ks)))
-        except Exception:
-            pass
 
     def create_job(
         self,

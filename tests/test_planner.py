@@ -1,3 +1,5 @@
+from itertools import pairwise
+
 import pytest
 
 from cassandra_rekey.planner import (
@@ -21,7 +23,7 @@ def test_split_covers_full_ring():
 
 def test_split_no_gaps_or_overlaps():
     chunks = split_token_range(64)
-    for prev, nxt in zip(chunks, chunks[1:], strict=False):
+    for prev, nxt in pairwise(chunks):
         assert prev.end_token == nxt.start_token
 
 

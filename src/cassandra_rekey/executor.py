@@ -6,7 +6,6 @@ from uuid import UUID
 
 from cassandra import ConsistencyLevel
 from cassandra.cluster import Session
-from cassandra.query import SimpleStatement
 
 from cassandra_rekey.backpressure import BackpressureMonitor
 from cassandra_rekey.config import ExecutionConfig, TableConfig
